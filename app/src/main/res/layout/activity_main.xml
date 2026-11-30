@@ -79,14 +79,14 @@
         android:paddingTop="18dp"
         android:paddingEnd="24dp"
         android:paddingBottom="12dp"
-        android:clipChildren="false"
-        android:clipToPadding="false">
+        android:clipChildren="true"
+        android:clipToPadding="true">
 
-        <!-- 右側頂部列 -->
+        <!-- 1. 右側頂部標題與按鈕列 -->
         <RelativeLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginBottom="12dp">
+            android:layout_marginBottom="4dp">
 
             <!-- 當前分類與線路說明 -->
             <LinearLayout
@@ -113,17 +113,6 @@
                     android:text="目前線路：連線中..."
                     android:textColor="#A0A0A0"
                     android:textSize="11sp" />
-
-                <TextView
-                    android:id="@+id/tvDiagnosticInfo"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="2dp"
-                    android:ellipsize="end"
-                    android:maxLines="1"
-                    android:text="診斷資訊：等待抓取..."
-                    android:textColor="#80FFFFFF"
-                    android:textSize="10sp" />
             </LinearLayout>
 
             <!-- 右上角操作按鈕群 -->
@@ -177,38 +166,51 @@
             </LinearLayout>
         </RelativeLayout>
 
-        <!-- 首頁上方橫向子分類 Tab 列 (支援遙控器左右選取與焦點切換) -->
+        <!-- 2. 診斷小字列 (獨立全寬列，不與按鈕重疊) -->
+        <TextView
+            android:id="@+id/tvDiagnosticInfo"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="8dp"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:text="診斷資訊：等待抓取..."
+            android:textColor="#80FFFFFF"
+            android:textSize="10sp" />
+
+        <!-- 3. 首頁上方橫向子分類 Tab 列 (固定高度 44dp，支援遙控器左右選取與焦點切換) -->
         <androidx.recyclerview.widget.RecyclerView
             android:id="@+id/rvSubTabs"
             android:layout_width="match_parent"
-            android:layout_height="40dp"
-            android:layout_marginBottom="12dp"
-            android:clipChildren="false"
-            android:clipToPadding="false"
+            android:layout_height="44dp"
+            android:layout_marginBottom="8dp"
+            android:clipChildren="true"
+            android:clipToPadding="true"
             android:descendantFocusability="afterDescendants"
             android:focusable="true"
             android:focusableInTouchMode="true"
             android:orientation="horizontal"
             android:visibility="visible" />
 
-        <!-- 海報牆主視圖與載入指示器 -->
+        <!-- 4. 海報牆主視圖與載入指示器 (嚴格裁切於邊界內，絕不向上覆蓋) -->
         <FrameLayout
             android:layout_width="match_parent"
             android:layout_height="0dp"
             android:layout_weight="1"
-            android:clipChildren="false"
-            android:clipToPadding="false">
+            android:clipChildren="true"
+            android:clipToPadding="true">
 
             <!-- 短劇海報網格 (4~5欄) -->
             <androidx.recyclerview.widget.RecyclerView
                 android:id="@+id/rvDramaGrid"
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
-                android:clipChildren="false"
+                android:clipChildren="true"
                 android:clipToPadding="false"
                 android:descendantFocusability="afterDescendants"
                 android:focusable="true"
                 android:focusableInTouchMode="true"
+                android:paddingTop="8dp"
                 android:paddingBottom="16dp" />
 
             <!-- 載入中狀態 (移除 indeterminateTint 以保證在所有 32 位元電視盒皆 100% 成功解析) -->

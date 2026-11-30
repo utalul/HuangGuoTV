@@ -97,30 +97,60 @@ class DramaAdapter(
             }
 
             if (item.coverUrl.isNotEmpty()) {
-                ivCover.load(item.coverUrl) {
-                    crossfade(true)
-                    placeholder(R.drawable.dialog_bg)
-                    error(R.drawable.dialog_bg)
-
-                    // 注入 Referer 與 User-Agent 防盜鏈 Header
-                    if (baseUrl.isNotEmpty()) {
-                        addHeader("Referer", baseUrl)
-                    }
-                    if (ua.isNotEmpty()) {
-                        addHeader("User-Agent", ua)
-                    }
-
-                    listener(
-                        onSuccess = { _, _ ->
-                            Log.d(TAG, "封面載入成功: ${item.title}")
-                        },
-                        onError = { _, result ->
-                            val errMessage = result.throwable.message ?: "未知錯誤"
-                            val shortUrl = if (item.coverUrl.length > 60) item.coverUrl.take(60) + "..." else item.coverUrl
-                            Log.e(TAG, "圖片載入失敗 [${item.title}]: $shortUrl, 原因: $errMessage")
-                            onFirstImageError?.invoke(errMessage)
+                if (item.coverUrl.startsWith("data:")) {
+                    try {
+                        val base64Str = item.coverUrl.substringAfter("base64,", "")
+                        if (base64Str.isNotEmpty()) {
+                            val imageBytes = android.util.Base64.decode(base64Str, android.util.Base64.DEFAULT)
+                            ivCover.load(imageBytes) {
+                                crossfade(true)
+                                placeholder(R.drawable.dialog_bg)
+                                error(R.drawable.dialog_bg)
+                                listener(
+                                    onSuccess = { _, _ ->
+                                        Log.d(TAG, "Base64 封面載入成功: ${item.title}")
+                                    },
+                                    onError = { _, result ->
+                                        val errMessage = result.throwable.message ?: "Base64解碼失敗"
+                                        Log.e(TAG, "Base64 圖片載入失敗 [${item.title}]: $errMessage")
+                                        onFirstImageError?.invoke(errMessage)
+                                    }
+                                )
+                            }
+                        } else {
+                            ivCover.setImageResource(R.drawable.dialog_bg)
                         }
-                    )
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Base64 解析異常 [${item.title}]: ${e.message}")
+                        ivCover.setImageResource(R.drawable.dialog_bg)
+                        onFirstImageError?.invoke("Base64異常: ${e.message}")
+                    }
+                } else {
+                    ivCover.load(item.coverUrl) {
+                        crossfade(true)
+                        placeholder(R.drawable.dialog_bg)
+                        error(R.drawable.dialog_bg)
+
+                        // 注入 Referer 與 User-Agent 防盜鏈 Header
+                        if (baseUrl.isNotEmpty()) {
+                            addHeader("Referer", baseUrl)
+                        }
+                        if (ua.isNotEmpty()) {
+                            addHeader("User-Agent", ua)
+                        }
+
+                        listener(
+                            onSuccess = { _, _ ->
+                                Log.d(TAG, "封面載入成功: ${item.title}")
+                            },
+                            onError = { _, result ->
+                                val errMessage = result.throwable.message ?: "未知錯誤"
+                                val shortUrl = if (item.coverUrl.length > 60) item.coverUrl.take(60) + "..." else item.coverUrl
+                                Log.e(TAG, "圖片載入失敗 [${item.title}]: $shortUrl, 原因: $errMessage")
+                                onFirstImageError?.invoke(errMessage)
+                            }
+                        )
+                    }
                 }
             } else {
                 ivCover.setImageResource(R.drawable.dialog_bg)

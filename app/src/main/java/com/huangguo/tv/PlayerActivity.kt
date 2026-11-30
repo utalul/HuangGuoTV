@@ -80,13 +80,10 @@ class PlayerActivity : AppCompatActivity() {
 
     private val handler = Handler(Looper.getMainLooper())
 
-    // 12 秒嗅探超時保護：提示並顯示直接開啟網頁播放按鈕
+    // 12 秒嗅探超時保護：直接自動切換顯示 WebView（最保險）
     private val sniffTimeoutRunnable = Runnable {
         if (exoPlayer?.isPlaying != true) {
-            layoutPlayerLoading.visibility = View.VISIBLE
-            tvPlayerLoadingStatus.text = "嗅探串流逾時 (12s)，可點擊下方直接開啟網頁播放"
-            btnDirectWebPlay.visibility = View.VISIBLE
-            btnDirectWebPlay.requestFocus()
+            showDirectWebPlay()
         }
     }
 
@@ -191,7 +188,7 @@ class PlayerActivity : AppCompatActivity() {
     private fun showDirectWebPlay() {
         handler.removeCallbacks(sniffTimeoutRunnable)
         layoutPlayerLoading.visibility = View.GONE
-        layoutWebViewContainer.visibility = View.VISIBLE
+        playerView.visibility = View.GONE
 
         val wv = webScraperBridge.getDetailWebView()
         if (wv != null) {
@@ -201,9 +198,11 @@ class PlayerActivity : AppCompatActivity() {
                 wv,
                 ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             )
+            layoutWebViewContainer.visibility = View.VISIBLE
+            layoutWebViewContainer.bringToFront()
             wv.visibility = View.VISIBLE
             wv.requestFocus()
-            showHint("已切換為網頁檢視模式，按 [返回鍵] 退出")
+            showHint("嗅探逾時，已自動切換為網頁播放，按 [返回鍵] 退出")
         } else {
             Toast.makeText(this, "網頁視圖未就緒", Toast.LENGTH_SHORT).show()
         }
@@ -214,12 +213,18 @@ class PlayerActivity : AppCompatActivity() {
      */
     private fun initExoPlayer() {
         val userAgent = configManager.getEffectiveUserAgent()
-        val currentHost = configManager.getCurrentTargetUrl()
+        val currentHost = configManager.getCurrentTargetUrl().trimEnd('/')
+        val origin = if (currentHost.startsWith("http")) currentHost else "https://huangguoai.com"
 
-        // 注入與 WebView 完全一致的 User-Agent 與 Referer，穿透防盜鏈
+        // 注入與 WebView 完全一致的 User-Agent、Referer 與 Origin，避免 auth_key 串流報 403
         val httpDataSourceFactory = DefaultHttpDataSource.Factory()
             .setUserAgent(userAgent)
-            .setDefaultRequestProperties(mapOf("Referer" to currentHost))
+            .setDefaultRequestProperties(
+                mapOf(
+                    "Referer" to "$origin/",
+                    "Origin" to origin
+                )
+            )
             .setConnectTimeoutMs(15000)
             .setReadTimeoutMs(15000)
             .setAllowCrossProtocolRedirects(true)
@@ -345,6 +350,8 @@ class PlayerActivity : AppCompatActivity() {
             handler.removeCallbacks(sniffTimeoutRunnable)
             btnDirectWebPlay.visibility = View.GONE
             layoutWebViewContainer.visibility = View.GONE
+            layoutWebViewContainer.removeAllViews()
+            playerView.visibility = View.VISIBLE
 
             val mediaItem = MediaItem.fromUri(Uri.parse(streamUrl))
             player.setMediaItem(mediaItem)
@@ -480,19 +487,20 @@ class PlayerActivity : AppCompatActivity() {
         val keyCode = event.keyCode
         val action = event.action
 
-        // 1. 若當前處於全螢幕網頁檢視模式，優先攔截返回鍵
+        // 1. 若當前處於全螢幕網頁檢視模式，按返回鍵直接關閉播放器頁面
         if (layoutWebViewContainer.visibility == View.VISIBLE) {
             if (action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_BACK) {
-                val wv = webScraperBridge.getDetailWebView()
-                if (wv != null && wv.canGoBack()) {
-                    wv.goBack()
-                    return true
-                } else {
-                    layoutWebViewContainer.visibility = View.GONE
-                    layoutWebViewContainer.removeAllViews()
-                    showHint("已關閉網頁檢視")
-                    return true
-                }
+                finish()
+                return true
+            }
+            return super.dispatchKeyEvent(event)
+        }
+
+        // 2. 若載入遮罩或逾時畫面顯示中，不攔截確認鍵 (DPAD_CENTER / ENTER)，讓按鈕正常觸發點擊
+        if (layoutPlayerLoading.visibility == View.VISIBLE) {
+            if (action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_BACK) {
+                finish()
+                return true
             }
             return super.dispatchKeyEvent(event)
         }

@@ -169,26 +169,34 @@ class WebScraperBridge(private val context: Context) {
                 handler?.proceed()
             }
 
+            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                injectXhrFetchHook(wv)
+            }
+
             override fun shouldInterceptRequest(
                 view: WebView?,
                 request: WebResourceRequest?
             ): WebResourceResponse? {
                 val reqUrl = request?.url?.toString() ?: return super.shouldInterceptRequest(view, request)
-                checkAndNotifyStreamUrl(reqUrl)
+                val method = request.method ?: "GET"
+                if (method.equals("GET", ignoreCase = true)) {
+                    checkAndNotifyStreamUrl(reqUrl, method)
+                }
                 return super.shouldInterceptRequest(view, request)
             }
 
             @Suppress("DEPRECATION")
             override fun shouldInterceptRequest(view: WebView?, url: String?): WebResourceResponse? {
                 if (url != null) {
-                    checkAndNotifyStreamUrl(url)
+                    checkAndNotifyStreamUrl(url, "GET")
                 }
                 return super.shouldInterceptRequest(view, url)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                Log.d(TAG, "詳情無頭載入完成: $url，注入選集與播放器嗅探腳本")
+                Log.d(TAG, "詳情無頭載入完成: $url，注入 XHR Hook、選集與播放器嗅探腳本")
                 injectDetailAndSnifferScript(wv)
             }
         }
@@ -197,18 +205,76 @@ class WebScraperBridge(private val context: Context) {
     }
 
     /**
-     * 檢查網址是否為真實影音串流 (.m3u8 / .mp4 / .flv / hls / stream)，若是則回調給播放器並取消超時計時
+     * 早期注入 XHR / Fetch Hook，第一時間捕捉帶有 auth_key 的 .m3u8 請求
      */
-    private fun checkAndNotifyStreamUrl(url: String) {
+    private fun injectXhrFetchHook(wv: WebView) {
+        val hookJs = """
+            (function() {
+                if (window.__hgHooked) return;
+                window.__hgHooked = true;
+                try {
+                    var origOpen = XMLHttpRequest.prototype.open;
+                    XMLHttpRequest.prototype.open = function(method, url) {
+                        try {
+                            if (url && typeof url === 'string') {
+                                var lower = url.toLowerCase();
+                                if (lower.indexOf('.m3u8') !== -1 && lower.indexOf('.m4s') === -1) {
+                                    var absUrl = new URL(url, location.href).href;
+                                    if (window.${INTERFACE_NAME} && window.${INTERFACE_NAME}.onStreamSniffed) {
+                                        window.${INTERFACE_NAME}.onStreamSniffed(absUrl);
+                                    }
+                                }
+                            }
+                        } catch(e) {}
+                        return origOpen.apply(this, arguments);
+                    };
+                } catch(e) {}
+                try {
+                    var origFetch = window.fetch;
+                    if (origFetch) {
+                        window.fetch = function(input, init) {
+                            try {
+                                var url = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
+                                if (url) {
+                                    var lower = url.toLowerCase();
+                                    if (lower.indexOf('.m3u8') !== -1 && lower.indexOf('.m4s') === -1) {
+                                        var absUrl = new URL(url, location.href).href;
+                                        if (window.${INTERFACE_NAME} && window.${INTERFACE_NAME}.onStreamSniffed) {
+                                            window.${INTERFACE_NAME}.onStreamSniffed(absUrl);
+                                        }
+                                    }
+                                }
+                            } catch(e) {}
+                            return origFetch.apply(this, arguments);
+                        };
+                    }
+                } catch(e) {}
+            })();
+        """.trimIndent()
+        try {
+            wv.evaluateJavascript(hookJs, null)
+        } catch (t: Throwable) {
+            Log.w(TAG, "injectXhrFetchHook 異常: ${t.message}")
+        }
+    }
+
+    /**
+     * 檢查網址是否為真實影音串流 (.m3u8 排除 .m4s 切片)，若是則回調給播放器並取消超時計時
+     */
+    private fun checkAndNotifyStreamUrl(url: String, method: String = "GET") {
+        if (!method.equals("GET", ignoreCase = true)) return
         val lower = url.lowercase()
+        if (lower.contains(".m4s") || lower.contains(".ts") ||
+            lower.contains(".js") || lower.contains(".css") ||
+            lower.contains(".apk") || lower.contains("google") || lower.contains("analytics")) {
+            return
+        }
         val isMedia = lower.contains(".m3u8") || lower.contains(".mp4") ||
-                      lower.contains("/hls/") || lower.contains("/playlist") ||
-                      lower.contains(".flv") || lower.contains("/video/") ||
-                      lower.contains("/stream/") || lower.contains("video/")
-        if (isMedia && !lower.contains(".js") && !lower.contains(".css") && !lower.contains(".apk") && !lower.contains("google") && !lower.contains("analytics")) {
+                      lower.contains("/hls/") || lower.contains("/playlist")
+        if (isMedia) {
             if (currentSniffedUrl != url) {
                 currentSniffedUrl = url
-                Log.i(TAG, "成功嗅探到影片串流網址: $url")
+                Log.i(TAG, "成功嗅探到真實串流網址 ($method): $url")
                 mainHandler.post {
                     cancelDetailTimeout()
                     pauseDetailVideo()
@@ -556,11 +622,35 @@ class WebScraperBridge(private val context: Context) {
                         clearInterval(scrollInterval);
                         setTimeout(function() {
                             doFullScrape();
-                        }, 600);
+                        }, 1000);
                     }
                 }, 450);
 
                 window.doFullScrape = doFullScrape;
+
+                // 將同網域 blob: 網址透過 fetch + FileReader 轉為 data:image/...;base64,...（絕不使用 Canvas）
+                function blobToDataUrl(blobUrl) {
+                    return new Promise(function(resolve) {
+                        try {
+                            fetch(blobUrl).then(function(resp) {
+                                return resp.blob();
+                            }).then(function(blob) {
+                                var reader = new FileReader();
+                                reader.onloadend = function() {
+                                    resolve(reader.result || '');
+                                };
+                                reader.onerror = function() {
+                                    resolve('');
+                                };
+                                reader.readAsDataURL(blob);
+                            })['catch'](function() {
+                                resolve('');
+                            });
+                        } catch(e) {
+                            resolve('');
+                        }
+                    });
+                }
 
                 function doFullScrape() {
                     autoClickAge();
@@ -571,7 +661,8 @@ class WebScraperBridge(private val context: Context) {
                         '關於我們', '关于我们', 'app', '下載', '下载', '登錄', '登录',
                         '客服', '聯繫', '联系', '版權', '版权', '廣告', '广告', '官方群',
                         '收藏', '歷史記錄', '历史记录', '加入我們', '加入我们', '立即播放', '立即观看',
-                        '播放', '观看'
+                        '播放', '观看',
+                        '下一页', '下一頁', '上一页', '上一頁', '尾页', '尾頁', '首页', '首頁'
                     ];
 
                     var categoryTitleKeywords = [
@@ -956,6 +1047,119 @@ class WebScraperBridge(private val context: Context) {
 
                     var dramaMap = {};
                     var dramaIndex = 0;
+
+                    // 1. 優先鎖定真實網站專屬卡片選擇器: div.hg-drama-card
+                    var hgCards = document.querySelectorAll('div.hg-drama-card');
+                    if (hgCards && hgCards.length > 0) {
+                        var hgPromises = [];
+                        for (var h = 0; h < hgCards.length; h++) {
+                            (function(card, idx) {
+                                hgPromises.push(new Promise(function(resolve) {
+                                    try {
+                                        var trackTitle = (card.getAttribute('data-track-title') || '').trim();
+                                        var titleEl = card.querySelector('.hg-drama-card__title a') || card.querySelector('.hg-drama-card__title');
+                                        var domTitle = titleEl ? (titleEl.innerText || titleEl.textContent || '').trim() : '';
+                                        var title = trackTitle || domTitle;
+
+                                        if (!title || isStrictDramaTitleBlacklisted(title)) {
+                                            resolve(null);
+                                            return;
+                                        }
+
+                                        var coverLink = card.querySelector('.hg-drama-card__cover-link') || card.querySelector('.hg-drama-card__title a') || card.querySelector('a');
+                                        var href = coverLink ? coverLink.href : '';
+                                        var trackId = (card.getAttribute('data-track-id') || '').trim();
+                                        if ((!href || href.indexOf('javascript') === 0 || href === '#') && trackId) {
+                                            href = location.origin + '/video/' + trackId + '/';
+                                        }
+                                        if (!href) {
+                                            resolve(null);
+                                            return;
+                                        }
+                                        href = toAbsoluteUrl(href);
+
+                                        var epEl = card.querySelector('.hg-drama-card__episode');
+                                        var scoreEl = card.querySelector('.hg-drama-card__score');
+                                        var epTxt = epEl ? (epEl.innerText || epEl.textContent || '').trim() : '';
+                                        var scoreTxt = scoreEl ? (scoreEl.innerText || scoreEl.textContent || '').trim() : '';
+                                        var badge = epTxt;
+                                        if (scoreTxt && badge) badge = badge + ' · ' + scoreTxt;
+                                        else if (scoreTxt) badge = scoreTxt;
+
+                                        var tagEls = card.querySelectorAll('.hg-drama-card__tags .hg-tag');
+                                        var tagList = [];
+                                        for (var tg = 0; tg < tagEls.length; tg++) {
+                                            var tt = (tagEls[tg].innerText || tagEls[tg].textContent || '').trim();
+                                            if (tt) tagList.push(tt);
+                                        }
+                                        var finalTag = tagList.join(' ');
+
+                                        var section = detectSection(card, idx, hgCards.length);
+                                        var imgEl = card.querySelector('.hg-drama-card__cover img') || card.querySelector('img');
+                                        var rawCover = imgEl ? (imgEl.currentSrc || imgEl.src || imgEl.getAttribute('data-src') || imgEl.getAttribute('data-original') || '') : '';
+                                        if (!rawCover) {
+                                            rawCover = extractCoverFromElement(card, coverLink);
+                                        }
+
+                                        var buildItem = function(finalCoverUrl) {
+                                            if (!finalCoverUrl && !finalTag) {
+                                                finalTag = (card.outerHTML || '').substring(0, 80).replace(/\s+/g, ' ');
+                                            }
+                                            resolve({
+                                                id: 'drama_' + idx,
+                                                title: title.replace(/\n+/g, ' ').substring(0, 40),
+                                                coverUrl: finalCoverUrl || '',
+                                                detailUrl: href,
+                                                badge: badge,
+                                                section: section,
+                                                tag: finalTag
+                                            });
+                                        };
+
+                                        if (rawCover && rawCover.indexOf('blob:') === 0) {
+                                            blobToDataUrl(rawCover).then(function(dataUrl) {
+                                                buildItem(dataUrl);
+                                            })['catch'](function() {
+                                                buildItem('');
+                                            });
+                                        } else {
+                                            buildItem(rawCover ? toAbsoluteUrl(rawCover) : '');
+                                        }
+                                    } catch(e) {
+                                        resolve(null);
+                                    }
+                                }));
+                            })(hgCards[h], h);
+                        }
+
+                        Promise.all(hgPromises).then(function(items) {
+                            var dramaResults = [];
+                            var seenTitles = {};
+                            for (var i = 0; i < items.length; i++) {
+                                var it = items[i];
+                                if (!it) continue;
+                                var key = it.title.toLowerCase();
+                                if (!seenTitles[key]) {
+                                    seenTitles[key] = true;
+                                    dramaResults.push(it);
+                                }
+                            }
+                            try {
+                                if (window.${INTERFACE_NAME} && window.${INTERFACE_NAME}.onDataScraped) {
+                                    window.${INTERFACE_NAME}.onDataScraped(
+                                        JSON.stringify(categories),
+                                        JSON.stringify(subTabs),
+                                        JSON.stringify(dramaResults)
+                                    );
+                                }
+                            } catch(callErr) {
+                                console.error('onDataScraped 傳輸異常: ' + callErr);
+                            }
+                        });
+                        return;
+                    }
+
+                    // 2. 降級：無 .hg-drama-card 的頁面才掃描一般卡片與連結
                     var cards = document.querySelectorAll(
                         'a, .van-card, [class*="drama"], [class*="item"], [class*="card"], .video-card, li'
                     );
@@ -1092,24 +1296,39 @@ class WebScraperBridge(private val context: Context) {
                         }
                     }
 
-                    var dramaResults = [];
+                    var fallbackPromises = [];
                     for (var k in dramaMap) {
                         if (dramaMap.hasOwnProperty(k)) {
-                            dramaResults.push(dramaMap[k].item);
+                            (function(item) {
+                                if (item.coverUrl && item.coverUrl.indexOf('blob:') === 0) {
+                                    fallbackPromises.push(
+                                        blobToDataUrl(item.coverUrl).then(function(dataUrl) {
+                                            item.coverUrl = dataUrl || '';
+                                            return item;
+                                        })['catch'](function() {
+                                            return item;
+                                        })
+                                    );
+                                } else {
+                                    fallbackPromises.push(Promise.resolve(item));
+                                }
+                            })(dramaMap[k].item);
                         }
                     }
 
-                    try {
-                        if (window.${INTERFACE_NAME} && window.${INTERFACE_NAME}.onDataScraped) {
-                            window.${INTERFACE_NAME}.onDataScraped(
-                                JSON.stringify(categories),
-                                JSON.stringify(subTabs),
-                                JSON.stringify(dramaResults)
-                            );
+                    Promise.all(fallbackPromises).then(function(dramaResults) {
+                        try {
+                            if (window.${INTERFACE_NAME} && window.${INTERFACE_NAME}.onDataScraped) {
+                                window.${INTERFACE_NAME}.onDataScraped(
+                                    JSON.stringify(categories),
+                                    JSON.stringify(subTabs),
+                                    JSON.stringify(dramaResults)
+                                );
+                            }
+                        } catch(callErr) {
+                            console.error('onDataScraped 傳輸異常: ' + callErr);
                         }
-                    } catch(callErr) {
-                        console.error('onDataScraped 傳輸異常: ' + callErr);
-                    }
+                    });
                 }
             })();
         """.trimIndent()
@@ -1122,12 +1341,14 @@ class WebScraperBridge(private val context: Context) {
 
     /**
      * 注入詳情頁選集與播放器嗅探 JS
-     * 1. 輪詢檢查 DOM <video> 標籤，若有 direct video src 立即通報
-     * 2. 深入檢查 <iframe> 標籤，自動通報 iframe.src 載入深層串流
-     * 3. 500ms 高頻輪巡自動點擊「立即播放」、「第1集」、「開始播放」等按鈕
-     * 4. 完整抓取多集集數清單
+     * 1. 確保掛載 XHR / Fetch Hook 攔截包含 .m3u8 的請求（含 auth_key）
+     * 2. 輪詢檢查 DOM <video> 標籤，若有 direct video src 立即通報
+     * 3. 深入檢查 <iframe> 標籤，自動通報 iframe.src 載入深層串流
+     * 4. 500ms 高頻輪巡自動點擊 <video> 本身、中央播放遮罩與播放按鈕
+     * 5. 完整抓取多集集數清單
      */
     private fun injectDetailAndSnifferScript(wv: WebView) {
+        injectXhrFetchHook(wv)
         val js = """
             (function() {
                 try {
@@ -1155,8 +1376,21 @@ class WebScraperBridge(private val context: Context) {
 
                 function triggerPlayClick() {
                     autoClickAge();
+                    // 1. 嘗試直接點擊與播放 <video> 元素本身
+                    var videos = document.querySelectorAll('video');
+                    for (var v = 0; v < videos.length; v++) {
+                        try {
+                            videos[v].click();
+                            var p = videos[v].play();
+                            if (p && p['catch']) p['catch'](function(){});
+                        } catch(e) {}
+                    }
+
+                    // 2. 點擊畫面中央播放遮罩與常見播放器播放鍵
                     var playKeywords = ['立即播放', '第1集', '开始播放', '開始播放', '立即观看', '立即觀看', '播放', '观看', '觀看', '全集播放', '选集', '選集'];
-                    var clickables = document.querySelectorAll('button, a, div, span, [role="button"], .van-button, .play-btn, .btn-play, [class*="play"], [class*="start"]');
+                    var clickables = document.querySelectorAll(
+                        'button, a, div, span, [role="button"], .van-button, .play-btn, .btn-play, .vjs-big-play-button, .dplayer-play-icon, .xgplayer-start, .art-icon-play, [class*="play"], [class*="start"]'
+                    );
                     for (var i = 0; i < clickables.length; i++) {
                         var el = clickables[i];
                         var txt = (el.innerText || el.textContent || '').trim();
@@ -1165,14 +1399,13 @@ class WebScraperBridge(private val context: Context) {
                                 if (txt === playKeywords[k] || (txt.indexOf(playKeywords[k]) !== -1 && txt.length <= 10)) {
                                     try {
                                         el.click();
-                                        console.log('自動點擊播放按鈕: ' + txt);
                                         return true;
                                     } catch(e) {}
                                 }
                             }
                         }
                         var cls = el.className || '';
-                        if (typeof cls === 'string' && (cls.indexOf('btn-play') !== -1 || cls.indexOf('play-icon') !== -1 || cls.indexOf('video-play') !== -1)) {
+                        if (typeof cls === 'string' && (cls.indexOf('btn-play') !== -1 || cls.indexOf('play-icon') !== -1 || cls.indexOf('video-play') !== -1 || cls.indexOf('big-play') !== -1 || cls.indexOf('xgplayer-start') !== -1)) {
                             try {
                                 el.click();
                                 return true;
@@ -1416,10 +1649,12 @@ class WebScraperBridge(private val context: Context) {
             Log.i(TAG, "收到 JS Interface onStreamSniffed: $streamUrl")
             if (streamUrl.isNotBlank() && (streamUrl.startsWith("http://") || streamUrl.startsWith("https://"))) {
                 val lower = streamUrl.lowercase()
-                if (!lower.contains(".js") && !lower.contains(".css") && !lower.contains(".apk") && !lower.contains("google") && !lower.contains("analytics")) {
+                if (!lower.contains(".m4s") && !lower.contains(".ts") &&
+                    !lower.contains(".js") && !lower.contains(".css") &&
+                    !lower.contains(".apk") && !lower.contains("google") && !lower.contains("analytics")) {
                     if (currentSniffedUrl != streamUrl) {
                         currentSniffedUrl = streamUrl
-                        Log.i(TAG, "DOM <video> 成功取得直連影片網址: $streamUrl")
+                        Log.i(TAG, "成功取得真實串流網址 (JS/XHR/DOM): $streamUrl")
                         mainHandler.post {
                             cancelDetailTimeout()
                             pauseDetailVideo()
@@ -1429,7 +1664,7 @@ class WebScraperBridge(private val context: Context) {
                     }
                 }
             }
-            checkAndNotifyStreamUrl(streamUrl)
+            checkAndNotifyStreamUrl(streamUrl, "GET")
         }
 
         @JavascriptInterface
