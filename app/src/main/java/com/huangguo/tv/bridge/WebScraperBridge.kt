@@ -35,7 +35,7 @@ class WebScraperBridge(private val context: Context) {
     companion object {
         private const val TAG = "WebScraperBridge"
         private const val INTERFACE_NAME = "AndroidBridge"
-        private const val SCRAPE_TIMEOUT_MS = 15000L // 15 秒超時保護
+        private const val SCRAPE_TIMEOUT_MS = 20000L // 20 秒超時保護（預留圖片 blob 解密時間）
         const val MSG_MISSING_WEBVIEW = "系統缺少 Android System WebView 元件，請安裝或更新 WebView"
     }
 
@@ -169,6 +169,16 @@ class WebScraperBridge(private val context: Context) {
                 handler?.proceed()
             }
 
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val targetUrl = request?.url?.toString()
+                return shouldBlockDetailNavigation(targetUrl)
+            }
+
+            @Suppress("DEPRECATION")
+            override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                return shouldBlockDetailNavigation(url)
+            }
+
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 injectXhrFetchHook(wv)
@@ -202,6 +212,46 @@ class WebScraperBridge(private val context: Context) {
         }
         detailWebView = wv
         return true
+    }
+
+    /**
+     * 鎖定詳情頁網域與 /video/ 路徑，阻擋一切跳轉至技術錯誤頁、廣告頁或首頁的重定向
+     */
+    private fun shouldBlockDetailNavigation(targetUrl: String?): Boolean {
+        if (targetUrl.isNullOrBlank()) return true
+        return try {
+            val targetUri = android.net.Uri.parse(targetUrl)
+            val targetHost = targetUri.host?.lowercase() ?: ""
+            val targetPath = targetUri.path?.lowercase() ?: ""
+            val currentHost = android.net.Uri.parse(configManager.getCurrentTargetUrl()).host?.lowercase() ?: ""
+
+            val isSameHost = targetHost.isNotEmpty() && (targetHost == currentHost || targetHost.endsWith(".$currentHost"))
+            val isVideoPage = targetPath.contains("/video/")
+            if (!isSameHost || !isVideoPage) {
+                Log.w(TAG, "阻擋詳情頁非預期跳轉: $targetUrl (預期網域: $currentHost)")
+                true
+            } else {
+                false
+            }
+        } catch (e: Exception) {
+            true
+        }
+    }
+
+    /**
+     * 進入網頁檢視模式時立即停止所有自動嗅探與點擊腳本
+     */
+    fun stopDetailSniffingScripts() {
+        mainHandler.post {
+            try {
+                detailWebView?.evaluateJavascript(
+                    "if (window.__hgPollTimer) { clearInterval(window.__hgPollTimer); window.__hgPollTimer = null; }",
+                    null
+                )
+            } catch (t: Throwable) {
+                Log.w(TAG, "停止自動腳本異常: ${t.message}")
+            }
+        }
     }
 
     /**
@@ -620,9 +670,31 @@ class WebScraperBridge(private val context: Context) {
 
                     if (scrollCount >= maxScrolls) {
                         clearInterval(scrollInterval);
+                        // 滾動後延遲 2000ms 並輪巡檢查前幾張封面是否已解密成 blob:
                         setTimeout(function() {
-                            doFullScrape();
-                        }, 1000);
+                            var blobWaitTries = 0;
+                            var maxBlobWait = 8;
+                            var blobCheckTimer = setInterval(function() {
+                                blobWaitTries++;
+                                var coverImgs = document.querySelectorAll('.hg-drama-card__cover img');
+                                var hasBlob = false;
+                                if (coverImgs.length === 0) {
+                                    hasBlob = true; // 非 .hg-drama-card 頁面直接抓取
+                                } else {
+                                    for (var bi = 0; bi < Math.min(coverImgs.length, 5); bi++) {
+                                        var bSrc = coverImgs[bi].currentSrc || coverImgs[bi].src || '';
+                                        if (bSrc.indexOf('blob:') === 0) {
+                                            hasBlob = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (hasBlob || blobWaitTries >= maxBlobWait) {
+                                    clearInterval(blobCheckTimer);
+                                    doFullScrape();
+                                }
+                            }, 400);
+                        }, 2000);
                     }
                 }, 450);
 
@@ -1066,11 +1138,16 @@ class WebScraperBridge(private val context: Context) {
                                             return;
                                         }
 
-                                        var coverLink = card.querySelector('.hg-drama-card__cover-link') || card.querySelector('.hg-drama-card__title a') || card.querySelector('a');
-                                        var href = coverLink ? coverLink.href : '';
                                         var trackId = (card.getAttribute('data-track-id') || '').trim();
-                                        if ((!href || href.indexOf('javascript') === 0 || href === '#') && trackId) {
+                                        var videoLink = card.querySelector('a[href*="/video/"]');
+                                        var coverLink = card.querySelector('.hg-drama-card__cover-link') || card.querySelector('.hg-drama-card__title a') || card.querySelector('a');
+                                        var href = '';
+                                        if (/^\d+$/.test(trackId)) {
                                             href = location.origin + '/video/' + trackId + '/';
+                                        } else if (videoLink && videoLink.href) {
+                                            href = videoLink.href;
+                                        } else if (coverLink && coverLink.href && coverLink.href.indexOf('javascript') === -1 && coverLink.href.indexOf('#') === -1) {
+                                            href = coverLink.href;
                                         }
                                         if (!href) {
                                             resolve(null);
@@ -1097,8 +1174,14 @@ class WebScraperBridge(private val context: Context) {
                                         var section = detectSection(card, idx, hgCards.length);
                                         var imgEl = card.querySelector('.hg-drama-card__cover img') || card.querySelector('img');
                                         var rawCover = imgEl ? (imgEl.currentSrc || imgEl.src || imgEl.getAttribute('data-src') || imgEl.getAttribute('data-original') || '') : '';
+                                        if (rawCover && rawCover.indexOf('cover-placeholder') !== -1) {
+                                            rawCover = imgEl.getAttribute('data-src') || imgEl.getAttribute('data-original') || '';
+                                        }
                                         if (!rawCover) {
                                             rawCover = extractCoverFromElement(card, coverLink);
+                                        }
+                                        if (rawCover && rawCover.indexOf('cover-placeholder') !== -1) {
+                                            rawCover = '';
                                         }
 
                                         var buildItem = function(finalCoverUrl) {
@@ -1376,41 +1459,27 @@ class WebScraperBridge(private val context: Context) {
 
                 function triggerPlayClick() {
                     autoClickAge();
-                    // 1. 嘗試直接點擊與播放 <video> 元素本身
+                    // 1. 安全嘗試直接播放 <video> 元素本身
                     var videos = document.querySelectorAll('video');
                     for (var v = 0; v < videos.length; v++) {
                         try {
-                            videos[v].click();
                             var p = videos[v].play();
                             if (p && p['catch']) p['catch'](function(){});
                         } catch(e) {}
                     }
 
-                    // 2. 點擊畫面中央播放遮罩與常見播放器播放鍵
-                    var playKeywords = ['立即播放', '第1集', '开始播放', '開始播放', '立即观看', '立即觀看', '播放', '观看', '觀看', '全集播放', '选集', '選集'];
-                    var clickables = document.querySelectorAll(
-                        'button, a, div, span, [role="button"], .van-button, .play-btn, .btn-play, .vjs-big-play-button, .dplayer-play-icon, .xgplayer-start, .art-icon-play, [class*="play"], [class*="start"]'
+                    // 2. 僅點擊播放器中央播放鈕（明確排除所有 <a> 連結、header 與 nav，絕不誤觸返回鍵）
+                    var playOverlays = document.querySelectorAll(
+                        '.vjs-big-play-button, .dplayer-play-icon, .xgplayer-start, .art-icon-play, .hg-player-play, .play-btn'
                     );
-                    for (var i = 0; i < clickables.length; i++) {
-                        var el = clickables[i];
-                        var txt = (el.innerText || el.textContent || '').trim();
-                        if (txt) {
-                            for (var k = 0; k < playKeywords.length; k++) {
-                                if (txt === playKeywords[k] || (txt.indexOf(playKeywords[k]) !== -1 && txt.length <= 10)) {
-                                    try {
-                                        el.click();
-                                        return true;
-                                    } catch(e) {}
-                                }
-                            }
-                        }
-                        var cls = el.className || '';
-                        if (typeof cls === 'string' && (cls.indexOf('btn-play') !== -1 || cls.indexOf('play-icon') !== -1 || cls.indexOf('video-play') !== -1 || cls.indexOf('big-play') !== -1 || cls.indexOf('xgplayer-start') !== -1)) {
-                            try {
-                                el.click();
-                                return true;
-                            } catch(e) {}
-                        }
+                    for (var i = 0; i < playOverlays.length; i++) {
+                        var el = playOverlays[i];
+                        if (el.tagName && el.tagName.toUpperCase() === 'A') continue;
+                        if (el.closest && (el.closest('a') || el.closest('header') || el.closest('nav'))) continue;
+                        try {
+                            el.click();
+                            return true;
+                        } catch(e) {}
                     }
                     return false;
                 }
@@ -1435,35 +1504,8 @@ class WebScraperBridge(private val context: Context) {
                     return false;
                 }
 
-                // 檢查播放頁中的 iframe，嗅探播放器內嵌網址
-                function sniffIframe() {
-                    var iframes = document.querySelectorAll('iframe');
-                    for (var i = 0; i < iframes.length; i++) {
-                        var ifr = iframes[i];
-                        var isrc = ifr.src || ifr.getAttribute('data-src') || '';
-                        if (isrc && isrc.indexOf('http') === 0) {
-                            var lower = isrc.toLowerCase();
-                            if (lower.indexOf('google') === -1 && lower.indexOf('analytics') === -1 &&
-                                lower.indexOf('facebook') === -1 && lower.indexOf('banner') === -1 &&
-                                lower.indexOf('ad.') === -1 && lower.indexOf('ads.') === -1) {
-                                if (lower.indexOf('.m3u8') !== -1 || lower.indexOf('.mp4') !== -1) {
-                                    if (window.${INTERFACE_NAME} && window.${INTERFACE_NAME}.onStreamSniffed) {
-                                        window.${INTERFACE_NAME}.onStreamSniffed(isrc);
-                                        return true;
-                                    }
-                                }
-                                if (window.${INTERFACE_NAME} && window.${INTERFACE_NAME}.onIframeDetected) {
-                                    window.${INTERFACE_NAME}.onIframeDetected(isrc);
-                                }
-                            }
-                        }
-                    }
-                    return false;
-                }
-
                 if (!sniffVideoDOM()) {
                     triggerPlayClick();
-                    sniffIframe();
                 }
 
                 function scrapeEpisodes() {
@@ -1512,17 +1554,21 @@ class WebScraperBridge(private val context: Context) {
 
                 scrapeEpisodes();
 
+                if (window.__hgPollTimer) {
+                    clearInterval(window.__hgPollTimer);
+                    window.__hgPollTimer = null;
+                }
                 var pollCount = 0;
-                var pollTimer = setInterval(function() {
+                window.__hgPollTimer = setInterval(function() {
                     pollCount++;
                     if (!sniffVideoDOM()) {
                         triggerPlayClick();
-                        sniffIframe();
                     }
-                    if (sniffVideoDOM() || pollCount >= 30) {
-                        clearInterval(pollTimer);
+                    if (sniffVideoDOM() || pollCount >= 10) {
+                        clearInterval(window.__hgPollTimer);
+                        window.__hgPollTimer = null;
                     }
-                }, 500);
+                }, 1000);
             })();
         """.trimIndent()
         try {
@@ -1665,17 +1711,6 @@ class WebScraperBridge(private val context: Context) {
                 }
             }
             checkAndNotifyStreamUrl(streamUrl, "GET")
-        }
-
-        @JavascriptInterface
-        fun onIframeDetected(iframeUrl: String) {
-            Log.i(TAG, "收到 JS Interface onIframeDetected: $iframeUrl")
-            mainHandler.post {
-                if (currentSniffedUrl == null && detailWebView != null) {
-                    Log.i(TAG, "轉向載入 iframe 深入嗅探串流: $iframeUrl")
-                    detailWebView?.loadUrl(iframeUrl)
-                }
-            }
         }
     }
 

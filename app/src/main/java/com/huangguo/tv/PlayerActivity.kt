@@ -187,6 +187,7 @@ class PlayerActivity : AppCompatActivity() {
      */
     private fun showDirectWebPlay() {
         handler.removeCallbacks(sniffTimeoutRunnable)
+        webScraperBridge.stopDetailSniffingScripts()
         layoutPlayerLoading.visibility = View.GONE
         playerView.visibility = View.GONE
 
